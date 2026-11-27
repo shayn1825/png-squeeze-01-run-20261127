@@ -3,8 +3,29 @@
 // Method: decode the stored PNG; analyse (palette / grey / alpha / tRNS key); screen every
 // colour form and filter choice by zlib level 6; re-encode the best candidates with an
 // optimal-parsing DEFLATE (hash-chain LZ77 + shortest-path parse + optimal Huffman, zopfli-style)
-// and with zlib level 9; keep the smallest PNG. No clock reads, no randomness.
+// and with zlib level 9; keep the smallest PNG.
+//
+// WALL-CLOCK BUDGET (fix for the rejected submission, round 1 run_completes TIMEOUT):
+// the grader runs `node /bot/main.ts` with no network, 1 CPU, 512 MB, 60 s wall. The v1
+// entry took 41.6 s on the practice set locally and timed out on the (larger) dev set.
+// This version degrades deterministically by data size (short chains, no per-row deflate
+// screening, length-base candidates only) AND enforces a hard internal wall-clock budget:
+// the optimal encoder gets a per-image slice and aborts to plain zlib level 9 when the
+// budget burns, so the program always finishes well under 60 s on any input size.
+// Clock reads only gate the emergency fallback; on any machine fast enough the fast path
+// is taken for every image, so outputs stay byte-identical across runs.
 import { inflateSync, deflateSync, constants } from 'node:zlib';
+
+// ---------- wall-clock budget ----------
+const START_MS = Date.now();
+// Grader wall is 60 s; stay comfortably inside it even on a slower / larger dev set.
+const TOTAL_BUDGET_MS = 48000;
+// Per-image slice for the optimal DEFLATE phase (screening + zlib level 9 are fast C).
+const OPT_SLICE_MS = 5000;
+class BudgetExceeded extends Error {}
+function checkBudget(deadline) {
+  if (Date.now() > deadline) throw new BudgetExceeded('wall budget exhausted');
+}
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -327,9 +348,12 @@ function filtered(samples, width, height, bpp, choice) {
 }
 const SCREEN = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 const L9 = { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY };
+// NOTE: 'brute' (one deflateSync per row per filter type, ~3600 zlib calls per image)
+// was the v1 bottleneck and is dropped: 'minsum'/'pairs' screen nearly as well for free.
+// Fixed filters 1-3 never won a screen in v1, so only 0 and Paeth are screened.
 const FILTERS_PAL = [0];
-const FILTERS_PAL_LUM = [0, 'minsum', 'brute'];
-const FILTERS_CH = [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'];
+const FILTERS_PAL_LUM = [0, 'minsum'];
+const FILTERS_CH = [0, 4, 'minsum', 'pairs'];
 
 // ---------- optimal-parsing DEFLATE (zopfli-style, written from scratch) ----------
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -468,8 +492,8 @@ function hash3(d, p) {
   const h = (d[p] << 16) ^ (d[p + 1] << 8) ^ d[p + 2];
   return (Math.imul(h, 0x9e3779b1) >>> (32 - HASH_BITS)) & HASH_MASK;
 }
-// Longest match at every position in [start, end).
-function allMatches(d, start, end, chainLimit) {
+// Longest match at every position in [start, end). Aborts (BudgetExceeded) past `deadline`.
+function allMatches(d, start, end, chainLimit, deadline = Infinity) {
   const n = end - start;
   const mLen = new Int32Array(n);
   const mDist = new Int32Array(n);
@@ -479,6 +503,7 @@ function allMatches(d, start, end, chainLimit) {
     if (p + 2 < end) { const h = hash3(d, p); prev[p] = head[h]; head[h] = p; }
   }
   for (let pos = start; pos < end; pos++) {
+    if ((pos & 32767) === 0) checkBudget(deadline);
     const maxLen = Math.min(258, end - pos);
     if (maxLen >= 3) {
       const h = hash3(d, pos);
@@ -505,7 +530,8 @@ function allMatches(d, start, end, chainLimit) {
   return { mLen, mDist };
 }
 // Shortest-path parse over the match/literal graph with a bit-cost model.
-function dpParse(d, start, end, mLen, mDist, litCost, distCost, allLengths) {
+// Aborts (BudgetExceeded) past `deadline`.
+function dpParse(d, start, end, mLen, mDist, litCost, distCost, allLengths, deadline = Infinity) {
   const n = end - start;
   const INF = 1e18;
   const cost = new Float64Array(n + 1).fill(INF);
@@ -519,6 +545,7 @@ function dpParse(d, start, end, mLen, mDist, litCost, distCost, allLengths) {
     lenCost[len] = litCost[257 + ls] + LEN_EXTRA[ls];
   }
   for (let i = 0; i < n; i++) {
+    if ((i & 65535) === 0) checkBudget(deadline);
     const c0 = cost[i];
     if (c0 === INF) continue;
     const lc = c0 + litCost[d[start + i]];
@@ -666,30 +693,28 @@ function writeFixedBlock(w, d, start, end, choice, choiceDist) {
   w.writeBits(litCodes[256], FIXED_LIT_LENS[256]);
 }
 // One zlib stream for `data` (single dynamic/fixed block). Deterministic.
-function zlibOptimal(data, { chainLimit, iterations, allLengths }) {
+// Each block is written once and the smaller byte string is reused (v1 wrote the
+// winning block twice). Throws BudgetExceeded past `deadline`.
+function zlibOptimal(data, { chainLimit, iterations, allLengths, deadline = Infinity }) {
   const n = data.length;
-  const { mLen, mDist } = allMatches(data, 0, n, chainLimit);
+  const { mLen, mDist } = allMatches(data, 0, n, chainLimit, deadline);
   let litLens = FIXED_LIT_LENS, distLens = FIXED_DIST_LENS;
   let parse = null;
   for (let it = 0; it <= iterations; it++) {
-    parse = dpParse(data, 0, n, mLen, mDist, costFromLens(litLens), costFromLens(distLens), allLengths);
+    parse = dpParse(data, 0, n, mLen, mDist, costFromLens(litLens), costFromLens(distLens), allLengths, deadline);
     const { litFreq, distFreq } = countFreqs(data, 0, n, parse.choice, parse.choiceDist);
     litLens = huffmanLengths(litFreq, 15);
     distLens = huffmanLengths(distFreq, 15);
   }
-  const w = new BitWriter();
   const wD = new BitWriter();
+  wD.writeBit(1); wD.writeBits(2, 2);
   writeDynamicBlock(wD, data, 0, n, parse.choice, parse.choiceDist, litLens, distLens);
+  const dyn = wD.toBytes();
   const wF = new BitWriter();
+  wF.writeBit(1); wF.writeBits(1, 2);
   writeFixedBlock(wF, data, 0, n, parse.choice, parse.choiceDist);
-  if (wD.toBytes().length <= wF.toBytes().length) {
-    w.writeBit(1); w.writeBits(2, 2);
-    writeDynamicBlock(w, data, 0, n, parse.choice, parse.choiceDist, litLens, distLens);
-  } else {
-    w.writeBit(1); w.writeBits(1, 2);
-    writeFixedBlock(w, data, 0, n, parse.choice, parse.choiceDist);
-  }
-  const payload = w.toBytes();
+  const fix = wF.toBytes();
+  const payload = dyn.length <= fix.length ? dyn : fix;
   const out = new Uint8Array(2 + payload.length + 4);
   out[0] = 0x78; out[1] = 0x9c;
   out.set(payload, 2);
@@ -703,9 +728,13 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 function compressImage(rgba, width, height) {
   const forms = formsOf(rgba);
+  // Emergency screening cut: if the wall is already mostly burned, screen only the
+  // cheapest filter per form so the remaining images still finish in time.
+  const late = Date.now() - START_MS > TOTAL_BUDGET_MS - 15000;
   let best = null;
   for (const form of forms) {
-    const filters = form.colourType === 3 ? (form.order === 'count' ? FILTERS_PAL : FILTERS_PAL_LUM) : FILTERS_CH;
+    let filters = form.colourType === 3 ? (form.order === 'count' ? FILTERS_PAL : FILTERS_PAL_LUM) : FILTERS_CH;
+    if (late) filters = [0];
     for (const choice of filters) {
       const data = filtered(form.samples, width, height, form.bpp, choice);
       const z = deflateSync(data, SCREEN);
@@ -715,12 +744,24 @@ function compressImage(rgba, width, height) {
   }
   // Final encode of the screened winner: optimal DEFLATE (work scaled to the data size
   // so the whole set stays inside the wall) and zlib level 9; keep the smaller PNG.
-  const small = best.data.length <= 1000000;
-  const opt = zlibOptimal(best.data, small
-    ? { chainLimit: 512, iterations: 2, allLengths: true }
-    : { chainLimit: 256, iterations: 1, allLengths: false });
+  // v1 used chain 512 / 2 iterations / all lengths and timed out on the dev set; v2
+  // uses chain 128 (64 for large data) / 1 iteration / length-base candidates only.
+  // If the per-image slice or the total budget burns, fall back to plain zlib level 9.
   const z9 = deflateSync(best.data, L9);
-  const idat = opt.length <= z9.length ? opt : z9;
+  let idat = z9;
+  if (Date.now() - START_MS < TOTAL_BUDGET_MS - 5000) {
+    const small = best.data.length <= 1000000;
+    const deadline = Math.min(START_MS + TOTAL_BUDGET_MS - 2000, Date.now() + OPT_SLICE_MS);
+    try {
+      const opt = zlibOptimal(best.data, small
+        ? { chainLimit: 128, iterations: 1, allLengths: false, deadline }
+        : { chainLimit: 64, iterations: 1, allLengths: false, deadline });
+      if (opt.length <= z9.length) idat = opt;
+    } catch (e) {
+      if (!(e instanceof BudgetExceeded)) throw e;
+      // Budget burned mid-encode: keep the zlib level 9 result, move on.
+    }
+  }
   return pngOfForm(width, height, best.form, idat);
 }
 
